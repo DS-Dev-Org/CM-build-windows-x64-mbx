@@ -1,55 +1,101 @@
 name: CM windows-x64 mbx
-run-name: CM windows-x64 ${{ inputs.source_sha }}
+run-name: CM windows-x64 ${{ fromJSON(inputs.plan).sha }}
 
 on:
   workflow_dispatch:
     inputs:
-      source_sha: {required: true, type: string}
-      platform: {required: true, type: string}
-      cache_write: {default: false, type: boolean}
-      version: {required: true, type: string}
+      plan: {required: true, type: string}
+
 permissions:
   contents: read
+  actions: write
 
 jobs:
   build:
-    if: inputs.platform == 'windows-x64'
+    if: fromJSON(inputs.plan).schema == 1 && fromJSON(inputs.plan).platform == 'windows-x64' && fromJSON(inputs.plan).pipeline == 'mbx'
     runs-on: windows-2025
     timeout-minutes: 100
     defaults:
       run:
         shell: bash
+        working-directory: cm
+    env:
+      CM_PLAN: ${{ inputs.plan }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        id: checkout
         with:
           repository: DS-Dev-Org/CM
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ fromJSON(inputs.plan).sha }}
+          path: cm
           persist-credentials: false
-      - name: 准备工具链和上游
+      - name: 核对源码提交
         env:
-          CM_EXPECTED_SHA: ${{ inputs.source_sha }}
+          CM_EXPECTED_SHA: ${{ fromJSON(inputs.plan).sha }}
         run: |
           git config --global --add safe.directory "$(pwd -P)"
           [[ "$CM_EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$CM_EXPECTED_SHA" ]]
-          bash xtask/src/ci/setup.sh x86_64-pc-windows-msvc cargo xtask ci prepare windows-x64
+      - uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        name: 恢复依赖
+        id: restore-deps
+        continue-on-error: true
+        with:
+          path: ${{ fromJSON(inputs.plan).cache.deps.paths }}
+          key: ${{ fromJSON(inputs.plan).cache.deps.key }}
+          restore-keys: ${{ fromJSON(inputs.plan).cache.deps.restore_keys }}
+      - name: 准备工具链和上游
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash xtask/src/ci/setup.sh x86_64-pc-windows-msvc cargo xtask ci windows-x64 --stage setup --cache mbx
       - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         id: mbx
         with:
           backend: github
-          version: ${{ inputs.version }}
-          working-directory: target/upstream/codex/codex-rs
-          save-on-workflow-dispatch: ${{ inputs.cache_write }}
+          version: ${{ fromJSON(inputs.plan).mbx.version }}
+          cache-generation: ${{ fromJSON(inputs.plan).mbx.generation }}
+          toolchain: ${{ fromJSON(inputs.plan).mbx.toolchain }}
+          working-directory: cm/target/upstream/codex/codex-rs
+          save-on-workflow-dispatch: ${{ fromJSON(inputs.plan).cache.write }}
           incremental: false
           raise-dirty-page-limits: false
-      - name: 构建、测试与打包
+      - name: 编译
+        id: compile
         env:
-          CM_CI_PREPARED: windows-x64
-          GH_TOKEN: ${{ github.token }}
           CM_CI_MBX_VERSION: ${{ steps.mbx.outputs.mbx-version }}
-        run: cargo xtask ci windows-x64
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          CM_MBX_CACHE_HIT: ${{ steps.mbx.outputs.cache-hit }}
+          CM_MBX_CACHE_SAVE_ELIGIBLE: ${{ steps.mbx.outputs.cache-save-eligible }}
+          CM_MBX_CACHE_SAVE_REASON: ${{ steps.mbx.outputs.cache-save-reason }}
+          CM_MBX_CACHE_KEY: ${{ steps.mbx.outputs.cache-primary-key }}
+        run: cargo xtask ci windows-x64 --stage compile --cache mbx
+      - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        name: 保存依赖
+        id: save-deps
+        if: ${{ !cancelled() && fromJSON(inputs.plan).cache.write && steps.compile.outcome == 'success' && steps.restore-deps.outputs.cache-hit != 'true' }}
+        continue-on-error: true
         with:
-          name: cm-mbx-metrics
-          path: target/ci-metrics.json
+          path: ${{ fromJSON(inputs.plan).cache.deps.paths }}
+          key: ${{ fromJSON(inputs.plan).cache.deps.key }}
+      - name: 执行测试
+        id: test
+        if: steps.compile.outcome == 'success' && contains(fromJSON(inputs.plan).stages, 'test')
+        continue-on-error: true
+        run: cargo xtask ci windows-x64 --stage test --cache mbx
+      - name: 打包
+        id: package
+        if: steps.test.outcome == 'success' && contains(fromJSON(inputs.plan).stages, 'package')
+        run: cargo xtask ci windows-x64 --stage package --cache mbx
+      - name: 写入缓存报告
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CM_DEPS_KEY: ${{ fromJSON(inputs.plan).cache.deps.key }}
+          CM_DEPS_MATCHED: ${{ steps.restore-deps.outputs.cache-matched-key }}
+          CM_DEPS_SAVE: ${{ steps.save-deps.outcome }}
+        run: bash xtask/src/ci/setup.sh x86_64-pc-windows-msvc cargo xtask ci windows-x64 --stage report --cache mbx
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        with:
+          name: cache-report
+          path: cm/target/cache-report.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 90
