@@ -29,6 +29,7 @@ jobs:
         env:
           CM_EXPECTED_SHA: ${{ inputs.source_sha }}
         run: |
+          git config --global --add safe.directory "$(pwd -P)"
           [[ "$CM_EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$CM_EXPECTED_SHA" ]]
           bash xtask/src/ci/setup.sh x86_64-pc-windows-msvc cargo xtask ci prepare windows-x64
       - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
