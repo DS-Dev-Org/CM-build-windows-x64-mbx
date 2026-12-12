@@ -1,5 +1,5 @@
 name: CM test windows-x64 mbx
-run-name: CM test windows-x64 ${{ fromJSON(inputs.plan).dispatch.run_id }}-${{ fromJSON(inputs.plan).dispatch.attempt }} ${{ fromJSON(inputs.plan).source.sha }}
+run-name: CM test windows-x64 ${{ fromJSON(inputs.plan).dispatch.run_id }}-${{ fromJSON(inputs.plan).dispatch.attempt }} ${{ fromJSON(inputs.plan).source.sha }} PR${{ fromJSON(inputs.plan).source.pr }}
 
 on:
   workflow_dispatch:
@@ -21,12 +21,15 @@ jobs:
         working-directory: cm
     env:
       CM_PLAN: ${{ inputs.plan }}
+      CM_TEST_COLD: ${{ fromJSON(inputs.plan).reuse == 'cold' }}
       CARGO_BUILD_JOBS: "4"
       CM_CI_DOCKER_MEMORY: 16g
     steps:
       - name: 核对第二版计划和固定入口
+        id: guard
         working-directory: .
         env:
+          CM_READ_TOKEN: ${{ github.token }}
           CM_WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           python -I - <<'CM_VERIFY'
@@ -68,6 +71,7 @@ jobs:
               for k in ("platform", "pipeline", "environment", "sccache_version"):
                   require(p[k] == fixed[k], k)
               require(env["GITHUB_REPOSITORY"] == fixed["repository"], "repository")
+              require(env["GITHUB_ACTOR_ID"] == "367684286", "dispatch actor")
               require(env["GITHUB_REF"] == "refs/heads/ci-test", "branch")
               require(sha(env["GITHUB_SHA"]) and env["GITHUB_SHA"] == env["CM_WORKFLOW_SHA"], "workflow sha")
               require(re.fullmatch("[0-9a-f]{64}", p["worker"]["sha256"]), "worker.sha256")
@@ -141,17 +145,201 @@ jobs:
                   return set(response.read().decode("utf-8").splitlines()) - {""}
 
 
+          """在候选检出前验证受信任的 GitHub 元数据。只把核验过的普通文件交给准备阶段。"""
+          from datetime import datetime, timedelta, timezone
+          import hashlib
+          import shutil
+          import socket
+          import tempfile
+          import urllib.error
+          import zipfile
+
+
+          def digest_file(path):
+              h = hashlib.sha256()
+              with path.open("rb") as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+
+          def api(path):
+              repo = os.environ["GITHUB_REPOSITORY"]
+              request = urllib.request.Request("https://api.github.com/repos/" + repo + "/actions/" + path)
+              request.add_unredirected_header("Authorization", "Bearer " + os.environ["CM_READ_TOKEN"])
+              return urllib.request.urlopen(request, timeout=90)
+
+
+          def query(path):
+              with api(path) as stream:
+                  return json.load(stream)
+
+
+          def scope(plan, previous):
+              require(plan["purpose"] == previous["purpose"] == "pr" and plan["reuse"] == "auto", "scope.purpose")
+              for key in ("schema", "worker", "platform", "pipeline", "environment"):
+                  require(plan[key] == previous[key], "scope." + key)
+              for field in ("pr", "base_ref", "repository"):
+                  require(previous["source"][field] == plan["source"][field], "scope." + field)
+
+
+          def eligible(plan, run, item, kind, now):
+              worker = plan["worker"]
+              require(run["repository"]["full_name"] == worker["repository"] and
+                      run["head_repository"]["full_name"] == worker["repository"], "run.repository")
+              require(run["event"] == "workflow_dispatch" and run["status"] == "completed"
+                      and run["actor"]["id"] == 367684286, "run.origin")
+              require(run["head_branch"] == worker["branch"] and run["head_sha"] == worker["sha"]
+                      and run["path"] == worker["path"], "run.workflow")
+              require(item["workflow_run"]["id"] == run["id"] and item["workflow_run"]["head_sha"] == run["head_sha"]
+                      and item["workflow_run"]["head_branch"] == run["head_branch"], "artifact.run")
+              require(item["name"] == f"cm-{kind}-{run['id']}-{run['run_attempt']}"
+                      and type(item["id"]) is int and item["id"] > 0, "artifact.identity")
+              require(re.fullmatch("sha256:[a-f0-9]{64}", item["digest"]), "artifact.digest")
+              created = datetime.fromisoformat(item["created_at"].replace("Z", "+00:00"))
+              expires = datetime.fromisoformat(item["expires_at"].replace("Z", "+00:00"))
+              return not item["expired"] and created <= now < min(created + timedelta(days=7), expires)
+
+
+          def download(item, dest):
+              with api("artifacts/" + str(item["id"]) + "/zip") as stream, dest.open("xb") as output:
+                  shutil.copyfileobj(stream, output)
+              require(dest.stat().st_size == item["size_in_bytes"] and
+                      "sha256:" + digest_file(dest) == item["digest"], "artifact.zip")
+
+
+          def unpack(path, directory, previous, run):
+              with zipfile.ZipFile(path) as archive:
+                  index = json.loads(archive.read("programs.json"), object_pairs_hook=unique)
+                  require(index["version"] == 1 and index["plan"] == previous and index["run_id"] == run["id"]
+                          and index["attempt"] == run["run_attempt"], "programs.source")
+                  entries = index["programs"]
+                  require(set(entries) <= set(index["required"]), "programs.required")
+                  names = {"programs.json"} | {key + ".bin" for key in entries}
+                  require(entries and len(archive.infolist()) == len(names) and set(archive.namelist()) == names,
+                          "programs.files")
+                  for key, record in entries.items():
+                      require(re.fullmatch("[a-zA-Z0-9_-]+", key) and record["restored"] is None, "unit.key")
+                      name = key + ".bin"
+                      require(archive.getinfo(name).file_size == record["size"] > 0, "unit.size")
+                      with archive.open(name) as src, (directory / name).open("xb") as out:
+                          shutil.copyfileobj(src, out)
+                      require(digest_file(directory / name) == record["sha256"], "unit.sha256")
+                  (directory / "programs.json").write_text(json.dumps(index), encoding="utf-8")
+                  return list(entries), index["required"]
+
+
+          def prior(plan, run, root, now):
+              rid, number = run["id"], run["run_attempt"]
+              rows = query(f"runs/{rid}/artifacts?per_page=100")["artifacts"]
+              found = {}
+              for kind in ("route", "units"):
+                  items = [item for item in rows if item["name"] == f"cm-{kind}-{rid}-{number}"]
+                  if not items:
+                      return None
+                  require(len(items) == 1, "artifact.duplicate")
+                  if not eligible(plan, run, items[0], kind, now):
+                      return None
+                  found[kind] = items[0]
+              with tempfile.TemporaryDirectory() as scratch:
+                  tmp = Path(scratch)
+                  download(found["route"], tmp / "route.zip")
+                  with zipfile.ZipFile(tmp / "route.zip") as archive:
+                      require(archive.namelist() == ["route.json"], "route.files")
+                      route = json.loads(archive.read("route.json"), object_pairs_hook=unique)
+                  require(route["run"] == str(rid) and route["attempt"] == str(number), "route.attempt")
+                  previous = route["plan"]
+                  if previous["source"]["base_ref"] != plan["source"]["base_ref"]:
+                      return None
+                  scope(plan, previous)
+                  download(found["units"], tmp / "units.zip")
+                  directory = root / str(rid)
+                  directory.mkdir()
+                  available, required = unpack(tmp / "units.zip", directory, previous, run)
+              return {"run": rid, "attempt": number, "id": found["units"]["id"],
+                      "digest": found["units"]["digest"], "sha": previous["source"]["sha"]}, available, required
+
+
+          def unavailable(exc):
+              # 无条目或上游服务临时不可用可以降级。鉴权、TLS 和完整性异常必须终止。
+              if isinstance(exc, urllib.error.HTTPError):
+                  return exc.code in (404, 408, 429, 500, 502, 503, 504)
+              if isinstance(exc, urllib.error.URLError):
+                  return isinstance(exc.reason, (TimeoutError, ConnectionError, socket.gaierror))
+              return isinstance(exc, (TimeoutError, ConnectionError))
+
+
+          def cache_policy(plan, lookup):
+              mode = plan["reuse"]
+              deps = mode != "cold"
+              compiler = mode in ("auto", "rebuild")
+              reason = "allowed" if compiler else "dependencies only" if deps else "cold start"
+              if deps:
+                  try:
+                      lookup("caches?per_page=1")
+                  except OSError as exc:
+                      if not unavailable(exc):
+                          raise
+                      reason = "cache service unavailable"
+                      deps = compiler = False
+              return {"deps": str(deps).lower(), "compiler": str(compiler).lower(), "reason": reason}
+
+
+          def gather(plan, runs, load, sources):
+              needed = None
+              for run in runs:
+                  if not run["display_title"].endswith(" PR" + str(plan["source"]["pr"])):
+                      continue
+                  if run["head_sha"] != plan["worker"]["sha"] or run["actor"]["id"] != 367684286:
+                      continue
+                  found = load(run)
+                  if found is None:
+                      continue
+                  origin, available, required = found
+                  if needed is None:
+                      needed = set(required)
+                  if needed.intersection(available):
+                      sources.append(origin)
+                      needed.difference_update(available)
+                  if not needed:
+                      break
+
+
+          def restore(plan):
+              base = Path("cm-verified")
+              base.mkdir()
+              sources = []
+              reason = "binary reuse disabled"
+              if plan["purpose"] == "pr" and plan["reuse"] == "auto":
+                  reason = "no matching test artifact"
+                  now = datetime.now(timezone.utc)
+                  try:
+                      runs = query("workflows/build.yml/runs?event=workflow_dispatch&branch=ci-test&status=completed&per_page=100")
+                      gather(plan, runs["workflow_runs"], lambda run: prior(plan, run, base, now), sources)
+                      if sources:
+                          reason = "verified"
+                  except OSError as exc:
+                      if not unavailable(exc):
+                          raise
+                      reason = "artifact service unavailable: " + type(exc).__name__
+              (base / "sources.json").write_text(json.dumps({"sources": sources, "reason": reason}), encoding="utf-8")
+
+
           if __name__ == "__main__":
               plan = verify(os.environ["CM_PLAN"], os.environ, registered)
-              if plan["purpose"] == "protocol":
-                  row = {**plan, "run": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
-                  Path("route.json").write_text(json.dumps(row), encoding="utf-8")
+              row = {"plan": plan, "run": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
+              Path("route.json").write_text(json.dumps(row), encoding="utf-8")
+              if plan["purpose"] != "protocol":
+                  policy = cache_policy(plan, query)
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                      for key, value in policy.items():
+                          print(f"{key}={value}", file=output)
+                  restore(plan)
           CM_VERIFY
       - name: 上传协议检查结果
-        if: fromJSON(inputs.plan).purpose == 'protocol'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: cm-route
+          name: cm-route-${{ github.run_id }}-${{ github.run_attempt }}
           path: route.json
           retention-days: 7
           if-no-files-found: error
@@ -172,8 +360,7 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$CM_EXPECTED_SHA" ]]
       - uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
         id: restore-deps
-        if: steps.checkout.outcome == 'success' && fromJSON(inputs.plan).reuse != 'cold'
-        continue-on-error: true
+        if: steps.checkout.outcome == 'success' && steps.guard.outputs.deps == 'true'
         with:
           path: ${{ fromJSON(inputs.plan).cache.deps.paths }}
           key: ${{ fromJSON(inputs.plan).cache.deps.key }}
@@ -185,7 +372,8 @@ jobs:
         id: mbx
         if: steps.checkout.outcome == 'success'
         with:
-          backend: github
+          backend: ${{ steps.guard.outputs.compiler == 'true' && 'github' || 'local' }}
+          empty-volume-fallback: false
           version: ${{ fromJSON(inputs.plan).mbx.version }}
           cache-generation: ${{ fromJSON(inputs.plan).mbx.generation }}
           toolchain: ${{ fromJSON(inputs.plan).mbx.toolchain }}
@@ -227,6 +415,9 @@ jobs:
       - name: 汇总测试证据
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         env:
+          CM_CACHE_DECISION: ${{ steps.guard.outputs.reason }}
+          CM_DEPS_OUTCOME: ${{ steps.restore-deps.outcome }}
+          CM_COMPILER_OUTCOME: ${{ steps.restore-sccache.outcome || steps.mbx.outcome }}
           CM_UNITS_ID: ${{ steps.units.outputs.artifact-id }}
           CM_UNITS_DIGEST: ${{ steps.units.outputs.artifact-digest }}
           CM_UNITS_OUTCOME: ${{ steps.units.outcome }}
