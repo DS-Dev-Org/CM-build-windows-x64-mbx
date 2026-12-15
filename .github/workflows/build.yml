@@ -1,5 +1,5 @@
 name: CM test windows-x64 mbx
-run-name: CM test windows-x64 ${{ fromJSON(inputs.plan).dispatch.run_id }}-${{ fromJSON(inputs.plan).dispatch.attempt }} ${{ fromJSON(inputs.plan).source.sha }} PR${{ fromJSON(inputs.plan).source.pr }}
+run-name: CM test windows-x64 ${{ fromJSON(inputs.plan).dispatch.run_id }}-${{ fromJSON(inputs.plan).dispatch.attempt }} ${{ fromJSON(inputs.plan).source.sha }} PR${{ fromJSON(inputs.plan).source.pr }}${{ fromJSON(inputs.plan).role && format(' {0} {1} {2}', fromJSON(inputs.plan).role, fromJSON(inputs.plan).request, fromJSON(inputs.plan).generation) || '' }}
 
 on:
   workflow_dispatch:
@@ -13,6 +13,9 @@ cache-mode: read
 
 jobs:
   verify:
+    concurrency:
+      group: cm-${{ fromJSON(inputs.plan).request || github.run_id }}
+      queue: max
     runs-on: windows-2025
     timeout-minutes: 100
     defaults:
@@ -25,7 +28,7 @@ jobs:
       CARGO_BUILD_JOBS: "4"
       CM_CI_DOCKER_MEMORY: 16g
     steps:
-      - name: 核对第二版计划和固定入口
+      - name: 核对计划和固定入口
         id: guard
         working-directory: .
         env:
@@ -62,11 +65,179 @@ jobs:
               return obj
 
 
+          """第三版单一 plan 输入。控制端与固定入口共用同一份严格校验。"""
+
+          import re
+
+
+          def contract(p):
+              def check(valid, key):
+                  if not valid:
+                      raise ValueError("无效的生产计划字段 " + key)
+
+              def fields(obj, keys, name):
+                  check(type(obj) is dict and obj.keys() == set(keys.split()), name)
+
+              def number(value):
+                  return type(value) is int and value > 0
+
+              def hash256(value):
+                  return type(value) is str and re.fullmatch("[a-f0-9]{64}", value)
+
+              def sha(value):
+                  return type(value) is str and re.fullmatch("[a-f0-9]{40}", value)
+
+              def key(name):
+                  return type(name) is str and re.fullmatch("host|aux-cargo-cm|(?:mod|test)-[a-zA-Z0-9_-]+", name)
+
+              fields(
+                  p,
+                  "schema purpose source dispatch worker platform pipeline environment toolchain "
+                  "sccache_version stages suites reuse cache mbx line role request scope generation units origins carry",
+                  "root",
+              )
+              check(type(p["schema"]) is int and p["schema"] == 3, "schema")
+              check(p["role"] in ("produce", "accept"), "role")
+              check(hash256(p["request"]) and hash256(p["scope"]) and number(p["generation"]), "identity")
+              check(p["reuse"] in ("auto", "retest", "rebuild", "clean", "cold"), "reuse")
+              check(
+                  p["pipeline"] in ("standard", "mbx")
+                  and re.fullmatch("(linux|windows|macos)-(x64|arm64)", p["platform"]),
+                  "platform",
+              )
+              worker = p["worker"]
+              expected = "DS-Dev-Org/CM-build-" + p["platform"] + ("-mbx" if p["pipeline"] == "mbx" else "")
+              check(
+                  worker["repository"] == expected
+                  and worker["path"] == ".github/workflows/build.yml"
+                  and sha(worker["sha"])
+                  and hash256(worker["sha256"]),
+                  "workflow",
+              )
+              check(
+                  type(p["units"]) is dict
+                  and p["units"]
+                  and all(key(k) and hash256(fp) for k, fp in p["units"].items()),
+                  "units",
+              )
+              check(("aux-cargo-cm" in p["units"]) == ("test-cargo-cm-test-author" in p["units"]), "author")
+              check(type(p["origins"]) is list, "origins")
+              if p["carry"] is not None:
+                  check(p["role"] == "accept" and p["reuse"] == "auto", "carry")
+                  carry = p["carry"]
+                  fields(carry, "report fingerprint fixture", "carry")
+                  check(number(carry["report"]) and hash256(carry["fingerprint"]), "carry.identity")
+                  if carry["fixture"] is not None:
+                      ref = carry["fixture"]
+                      fields(ref, "id run attempt digest", "fixture")
+                      check(
+                          all(number(ref[k]) for k in ("id", "run", "attempt"))
+                          and re.fullmatch("sha256:[0-9a-f]{64}", ref["digest"]),
+                          "fixture.identity",
+                      )
+              if p["role"] == "produce":
+                  check(
+                      p["stages"] == ["setup", "compile", "report"] and not p["origins"] and not p["suites"], "produce"
+                  )
+              else:
+                  check(
+                      p["stages"]
+                      in (
+                          ["setup", "compile", "test", "report"],
+                          ["setup", "compile", "test", "smoke", "report"],
+                          ["setup", "compile", "test", "smoke", "package", "report"],
+                      ),
+                      "accept",
+                  )
+              members, artifacts = set(), set()
+              for item in p["origins"]:
+                  fields(item, "run attempt id digest name branch worker template source plan programs", "origin")
+                  check(
+                      all(number(item[k]) for k in ("id", "run", "attempt")) and item["id"] not in artifacts, "artifact"
+                  )
+                  artifacts.add(item["id"])
+                  check(
+                      sha(item["source"])
+                      and sha(item["worker"])
+                      and hash256(item["template"])
+                      and item["branch"] in ("main", "ci-test")
+                      and hash256(item["plan"])
+                      and re.fullmatch("sha256:[a-f0-9]{64}", item["digest"])
+                      and re.fullmatch(
+                          "units|host|mod-[a-zA-Z0-9_-]+|rust-(author|ext|state|runtime|core|sdk|tools)", item["name"]
+                      ),
+                      "origin",
+                  )
+                  check(
+                      type(item["programs"]) is dict
+                      and item["programs"]
+                      and not members.intersection(item["programs"]),
+                      "origin.units",
+                  )
+                  check(
+                      ("aux-cargo-cm" in item["programs"]) == ("test-cargo-cm-test-author" in item["programs"]),
+                      "origin.author",
+                  )
+                  for name, ref in item["programs"].items():
+                      fields(ref, "sha256 size fingerprint", "program")
+                      check(
+                          name in p["units"]
+                          and hash256(ref["sha256"])
+                          and number(ref["size"])
+                          and hash256(ref["fingerprint"]),
+                          "program",
+                      )
+                      members.add(name)
+              if p["role"] == "accept":
+                  check(members == p["units"].keys(), "incomplete")
+              return p
+
+
+          def split_plan(plan, role, token, generation, scope, units, records=(), *, carry=None):
+              groups = {}
+              for row in records:
+                  origin = row["origin"]
+                  if row["scope"] != scope or origin["repository"] != plan["worker"]["repository"]:
+                      raise ValueError("不能跨范围恢复")
+                  name = row["key"]
+                  ref = {k: origin[k] for k in ("run", "attempt", "id", "digest", "name", "plan")}
+                  worker = origin["worker"]
+                  ref.update(
+                      source=origin["source"]["sha"],
+                      worker=worker["sha"],
+                      template=worker["sha256"],
+                      branch=worker["branch"],
+                  )
+                  packet = groups.setdefault(ref["id"], dict(ref, programs={}))
+                  if any(packet[k] != value for k, value in ref.items()) or name in packet["programs"]:
+                      raise ValueError("原始记录冲突")
+                  packet["programs"][name] = {k: row[k] for k in ("sha256", "size", "fingerprint")}
+              data = dict(
+                  plan,
+                  schema=3,
+                  role=role,
+                  request=token,
+                  generation=generation,
+                  scope=scope,
+                  units=units,
+                  origins=[groups[i] for i in sorted(groups)],
+                  carry=carry,
+              )
+              if role == "produce":
+                  data.update(suites=[], stages=["setup", "compile", "report"])
+              return contract(data)
+
+
+
           def verify(raw, env, registered):
               p = json.loads(raw, object_pairs_hook=unique)
-              fields(p, "schema purpose source dispatch worker platform pipeline environment toolchain "
+              split = p.get("schema") == 3
+              if split:
+                  contract(p)
+              else:
+                  fields(p, "schema purpose source dispatch worker platform pipeline environment toolchain "
                         "sccache_version stages suites reuse cache mbx line", "root")
-              require(type(p["schema"]) is int and p["schema"] == 2, "schema")
+              require(type(p["schema"]) is int and p["schema"] in (2,3), "schema")
               fixed = json.loads(r'''{"dir":"cm/target/ci-sccache","environment":{"container":null,"host":"x86_64-pc-windows-msvc","runner":"windows-2025","target":"x86_64-pc-windows-msvc"},"generation":"g1","paths":"C:/cmc/registry/index\nC:/cmc/registry/cache\nC:/cmc/git/db\ncm/target-xtask","pipeline":"mbx","platform":"windows-x64","repository":"DS-Dev-Org/CM-build-windows-x64-mbx","sccache_version":null,"size":"1536M","source":"DS-Dev-Org/CM"}''')
               for k in ("platform", "pipeline", "environment", "sccache_version"):
                   require(p[k] == fixed[k], k)
@@ -86,9 +257,9 @@ jobs:
                   require(type(ctl[k]) is int and ctl[k] > 0, "dispatch." + k)
               purpose, stages, suites, mode = (p[k] for k in ("purpose", "stages", "suites", "reuse"))
               require(purpose in ("pr", "manual", "compare", "mbx-upgrade", "protocol"), "purpose")
-              require(mode in ("auto", "rebuild", "clean", "cold"), "reuse")
+              require(mode in ("auto", "retest", "rebuild", "clean", "cold"), "reuse")
               require(purpose != "mbx-upgrade" or p["pipeline"] == "mbx", "purpose.pipeline")
-              require(mode != "auto" or (p["pipeline"] == "standard" and purpose != "compare"), "reuse")
+              require(mode not in ("auto","retest") or (p["pipeline"] == "standard" and purpose != "compare"), "reuse")
               line = "main"
               if purpose == "pr":
                   require(type(src["pr"]) is int and src["pr"] > 0 and sha(src["base_sha"])
@@ -107,7 +278,7 @@ jobs:
               else:
                   phases = ["setup", "compile", "test", "smoke", "package"]
                   require(stages in [phases[:i] + ["report"] for i in range(2, 6)], "stages")
-                  require(bool(suites) == ("smoke" in stages) and (purpose != "pr" or suites), "suites")
+                  require(bool(suites) == ("smoke" in stages) and (purpose != "pr" or suites or split), "suites")
               version = r"[0-9]+\.[0-9]+\.[0-9]+"
               toolchain = p["toolchain"]
               require(re.fullmatch(version, toolchain), "toolchain")
@@ -150,6 +321,8 @@ jobs:
           import hashlib
           import shutil
           import socket
+          import stat
+          import time
           import tempfile
           import urllib.error
           import zipfile
@@ -170,9 +343,22 @@ jobs:
               return urllib.request.urlopen(request, timeout=90)
 
 
+          def retry_read(operation, delay=time.sleep):
+              # 只重试无副作用的网络读取。404 为缺项，权限、证书和数据完整性错误立即抛出。
+              try:
+                  return operation()
+              except OSError as exc:
+                  if not unavailable(exc) or getattr(exc,"code",None) == 404:
+                      raise
+                  delay(1)
+                  return operation()
+
+
           def query(path):
-              with api(path) as stream:
-                  return json.load(stream)
+              def read():
+                  with api(path) as stream:
+                      return json.load(stream,object_pairs_hook=unique)
+              return retry_read(read)
 
 
           def scope(plan, previous):
@@ -202,31 +388,57 @@ jobs:
 
 
           def download(item, dest):
-              with api("artifacts/" + str(item["id"]) + "/zip") as stream, dest.open("xb") as output:
-                  shutil.copyfileobj(stream, output)
-              require(dest.stat().st_size == item["size_in_bytes"] and
-                      "sha256:" + digest_file(dest) == item["digest"], "artifact.zip")
+              def transfer():
+                  with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as output:
+                      partial = Path(output.name)
+                  try:
+                      with api("artifacts/" + str(item["id"]) + "/zip") as stream, partial.open("wb") as output:
+                          shutil.copyfileobj(stream, output)
+                      require(partial.stat().st_size == item["size_in_bytes"] and
+                              "sha256:" + digest_file(partial) == item["digest"], "artifact.zip")
+                      partial.replace(dest)
+                  finally:
+                      partial.unlink(missing_ok=True)
+              retry_read(transfer)
 
 
-          def unpack(path, directory, previous, run):
+          def unpack(path, directory, previous, run, selected=None):
               with zipfile.ZipFile(path) as archive:
-                  index = json.loads(archive.read("programs.json"), object_pairs_hook=unique)
-                  require(index["version"] == 1 and index["plan"] == previous and index["run_id"] == run["id"]
+                  info = archive.getinfo("programs.json")
+                  require(info.file_size <= 8 << 20 and all(
+                      stat.S_IFMT(entry.external_attr >> 16) in (0, stat.S_IFREG) and not entry.flag_bits & 1
+                      for entry in archive.infolist()), "programs.type")
+                  index = json.loads(archive.read(info), object_pairs_hook=unique)
+                  require(index["version"] == (2 if previous["schema"] == 3 else 1)
+                          and index["plan"] == previous and index["run_id"] == run["id"]
                           and index["attempt"] == run["run_attempt"], "programs.source")
                   entries = index["programs"]
                   require(set(entries) <= set(index["required"]), "programs.required")
                   names = {"programs.json"} | {key + ".bin" for key in entries}
                   require(entries and len(archive.infolist()) == len(names) and set(archive.namelist()) == names,
                           "programs.files")
+                  require(len({name.casefold() for name in names}) == len(names), "programs.alias")
+                  if selected is not None:
+                      require(selected and selected.keys() <= entries.keys(), "programs.selected")
                   for key, record in entries.items():
                       require(re.fullmatch("[a-zA-Z0-9_-]+", key) and record["restored"] is None, "unit.key")
                       name = key + ".bin"
                       require(archive.getinfo(name).file_size == record["size"] > 0, "unit.size")
+                      if selected is not None:
+                          if key not in selected:
+                              continue
+                          proof = selected[key]
+                          require(record["sha256"] == proof["sha256"] and record["size"] == proof["size"]
+                                  and record["fingerprint"]["digest"] == proof["fingerprint"], "unit.production")
+                          if index["version"] == 2 and key.startswith("test-"):
+                              require(record.get("nextest"), "unit.metadata")
                       with archive.open(name) as src, (directory / name).open("xb") as out:
                           shutil.copyfileobj(src, out)
                       require(digest_file(directory / name) == record["sha256"], "unit.sha256")
+                  if selected is not None:
+                      index["programs"] = {k:entries[k] for k in selected}
                   (directory / "programs.json").write_text(json.dumps(index), encoding="utf-8")
-                  return list(entries), index["required"]
+                  return list(index["programs"]), index["required"]
 
 
           def prior(plan, run, root, now):
@@ -272,7 +484,7 @@ jobs:
           def cache_policy(plan, lookup):
               mode = plan["reuse"]
               deps = mode != "cold"
-              compiler = mode in ("auto", "rebuild")
+              compiler = mode in ("auto","retest", "rebuild")
               reason = "allowed" if compiler else "dependencies only" if deps else "cold start"
               if deps:
                   try:
@@ -362,12 +574,132 @@ jobs:
               return result
 
 
+          def load_selected(plan, base, now):
+              # 逐份核对控制端指定的原始运行，只取本轮需要的归档。
+              import concurrent.futures
+              items = {}
+              for ref in plan["origins"]:
+                  identity = (ref["run"], ref["attempt"])
+                  if identity not in items:
+                      rid, attempt = identity
+                      run = query(f"runs/{rid}/attempts/{attempt}")
+                      require(run["id"] == rid and run["run_attempt"] == attempt and run["status"] == "completed"
+                              and run["head_branch"] == ref["branch"] and run["head_sha"] == ref["worker"]
+                              and run["actor"]["id"] == 367684286 and run["event"] == "workflow_dispatch"
+                              and run["path"] == plan["worker"]["path"]
+                              and run["repository"]["full_name"] == run["head_repository"]["full_name"]
+                              == plan["worker"]["repository"], "production.identity")
+                      listing = query(f"runs/{rid}/artifacts?per_page=100")
+                      require(listing["total_count"] == len(listing["artifacts"]), "production.history")
+                      items[identity] = (run, listing["artifacts"])
+
+              def fetch(ref):
+                  started = time.monotonic()
+                  run, listing = items[(ref["run"], ref["attempt"])]
+                  rid, attempt = ref["run"], ref["attempt"]
+                  require(run["head_sha"] == ref["worker"] and run["head_branch"] == ref["branch"], "production.template")
+                  matched = [a for a in listing if a["id"] == ref["id"]]
+                  if not matched:
+                      return None
+                  item, = matched
+                  require(item["digest"] == ref["digest"] and item["name"] == f"cm-{ref['name']}-{rid}-{attempt}"
+                          and item["workflow_run"]["head_sha"] == ref["worker"]
+                          and item["workflow_run"]["head_branch"] == ref["branch"]
+                          and item["workflow_run"]["id"] == rid, "production.file")
+                  ttl = 7 if ref["name"]=="units" else 30 if ref["name"]=="host" else 14
+                  created = datetime.fromisoformat(item["created_at"].replace("Z","+00:00"))
+                  expires = datetime.fromisoformat(item["expires_at"].replace("Z","+00:00"))
+                  if item["expired"] or now >= min(created + timedelta(days=ttl), expires):
+                      return None
+                  require(created <= now, "production.future")
+                  with tempfile.TemporaryDirectory() as scratch:
+                      path = Path(scratch)/"data.zip"
+                      download(item,path)
+                      with zipfile.ZipFile(path) as packet:
+                          require(packet.getinfo("programs.json").file_size <= 8 << 20, "production.metadata")
+                          previous = json.loads(packet.read("programs.json"),object_pairs_hook=unique)["plan"]
+                      canonical = json.dumps(previous,sort_keys=True,separators=(",",":")).encode()
+                      require(hashlib.sha256(canonical).hexdigest() == ref["plan"]
+                              and previous["platform"] == plan["platform"] and previous["pipeline"] == plan["pipeline"]
+                              and previous["worker"]["sha256"] == ref["template"] and previous["worker"]["sha"] == ref["worker"]
+                              and previous["source"]["sha"] == ref["source"], "production.plan")
+                      if previous["schema"] == 3:
+                          require(previous["role"]=="produce" and previous["scope"]==plan["scope"],"production.scope")
+                      else:
+                          require(previous["schema"] == 2 and ref["name"] == "units"
+                                  and previous["source"]["pr"] == plan["source"]["pr"] and previous["purpose"]=="pr",
+                                  "production.legacy")
+                      directory=base/str(ref["id"])
+                      directory.mkdir()
+                      unpack(path,directory,previous,run,ref["programs"])
+                  return dict(run=rid,attempt=attempt,id=ref["id"],digest=ref["digest"],sha=ref["source"],
+                              bytes=item["size_in_bytes"],started=started,seconds=time.monotonic()-started)
+
+              # 一个归档一个独立目录，最多两路只读传输，退出线程池后才允许准备清单。
+              with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                  refs = list(pool.map(fetch,plan["origins"]))
+              return [ref for ref in refs if ref is not None]
+
+
+          def restore_fixtures(plan,base,now):
+              destination=base/"fixtures"
+              destination.mkdir()
+              if plan["carry"]["fixture"] is None:
+                  require(not (set(plan["suites"])-{"cli"}),"missing fixtures")
+                  return
+              ref=plan["carry"]["fixture"]
+              rid,attempt=ref["run"],ref["attempt"]
+              item=query(f"artifacts/{ref['id']}")
+              run=query(f"runs/{rid}/attempts/{attempt}")
+              require(run["id"]==rid and run["run_attempt"]==attempt and run["conclusion"]=="success"
+                      and run["actor"]["id"]==367684286 and run["event"]=="workflow_dispatch"
+                      and run["path"]==plan["worker"]["path"] and run["head_sha"]==plan["worker"]["sha"]
+                      and run["head_branch"]==plan["worker"]["branch"],"fixture.run")
+              created=datetime.fromisoformat(item["created_at"].replace("Z","+00:00"))
+              expires=datetime.fromisoformat(item["expires_at"].replace("Z","+00:00"))
+              require(item["name"]==f"cm-fixtures-{rid}-{attempt}" and item["workflow_run"]["id"]==rid
+                      and item["id"]==ref["id"] and item["digest"]==ref["digest"] and not item["expired"]
+                      and created<=now<min(expires,created+timedelta(days=14)),"fixture.origin")
+              with tempfile.TemporaryDirectory() as folder:
+                  path=Path(folder)/"fixtures.zip"
+                  download(item,path)
+                  with zipfile.ZipFile(path) as z:
+                      used=set()
+                      for info in z.infolist():
+                          name=info.filename
+                          parts=name.split("/")
+                          require(name.casefold() not in used and len(parts)<=2
+                                  and (len(parts)==1 or parts[0] in ("mods","model-io"))
+                                  and all(re.fullmatch("[a-zA-Z0-9_][a-zA-Z0-9_.-]*",k) for k in parts)
+                                  and name.endswith((".toml",".cmod"))
+                                  and stat.S_IFMT(info.external_attr>>16) in (0,stat.S_IFREG),
+                                  "fixture.path")
+                          used.add(name.casefold())
+                          target=destination/name
+                          target.parent.mkdir(exist_ok=True)
+                          with z.open(info) as src, target.open("xb") as out:
+                              shutil.copyfileobj(src,out)
+                      require(used,"fixture.empty")
+
+
           def restore(plan):
               base = Path("cm-verified")
               base.mkdir()
               sources, reports = [], []
               reason = "binary reuse disabled"
-              if plan["purpose"] == "pr" and plan["reuse"] == "auto":
+              if plan["schema"] == 3:
+                  reason = "production"
+                  if plan["role"] == "accept":
+                      try:
+                          sources = load_selected(plan,base,datetime.now(timezone.utc))
+                          if plan["carry"] is not None:
+                              restore_fixtures(plan,base,datetime.now(timezone.utc))
+                          reason = "verified" if len(sources)==len(plan["origins"]) else "missing or expired"
+                      except OSError as exc:
+                          if not unavailable(exc):
+                              raise
+                          reason = "temporary input failure"
+              elif plan["purpose"] == "pr" and plan["reuse"] == "auto":
                   reason = "no matching test artifact"
                   now = datetime.now(timezone.utc)
                   try:
@@ -384,11 +716,36 @@ jobs:
               (base / "sources.json").write_text(json.dumps({"sources": sources, "reason": reason, "history": reports}), encoding="utf-8")
 
 
+          def verify_producer(plan, env, lookup):
+              # 仅允许首次派发。每次接管须持有新请求号和代次，原编号的重跑不能再生产。
+              require(plan["role"]=="produce" and env["GITHUB_RUN_ATTEMPT"]=="1", "production.attempt")
+              request=f" produce {plan['request']} {plan['generation']}"
+              expected = (f"CM test {plan['platform']} {plan['dispatch']['run_id']}-{plan['dispatch']['attempt']} "
+                          f"{plan['source']['sha']} PR{plan['source']['pr'] or ''}"+request)
+              current=int(env["GITHUB_RUN_ID"])
+              found=[]
+              page=1
+              while page<=10:
+                  path="workflows/build.yml/runs?event=workflow_dispatch&branch=ci-test&per_page=100"
+                  body=lookup(path+f"&page={page}")
+                  rows=body["workflow_runs"]
+                  found.extend(r for r in rows if r["actor"]["id"]==367684286 and r["display_title"].endswith(request))
+                  if len(rows)<100 or found:
+                      break
+                  page+=1
+              require(found and min(r["id"] for r in found)==current,"production.duplicate")
+              row,=[r for r in found if r["id"]==current]
+              require(row["display_title"]==expected and row["head_sha"]==env["GITHUB_SHA"]
+                      and row["path"]==plan["worker"]["path"] and row["run_attempt"]==1,"production.generation")
+
+
           if __name__ == "__main__":
               plan = verify(os.environ["CM_PLAN"], os.environ, registered)
               row = {"plan": plan, "run": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
               Path("route.json").write_text(json.dumps(row), encoding="utf-8")
               if plan["purpose"] != "protocol":
+                  if plan.get("role")=="produce":
+                      verify_producer(plan,os.environ,query)
                   policy = cache_policy(plan, query)
                   with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                       for key, value in policy.items():
@@ -400,7 +757,7 @@ jobs:
         with:
           name: cm-route-${{ github.run_id }}-${{ github.run_attempt }}
           path: route.json
-          retention-days: 7
+          retention-days: 30
           if-no-files-found: error
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         if: fromJSON(inputs.plan).purpose != 'protocol'
@@ -448,9 +805,231 @@ jobs:
           CM_MBX_CACHE_SAVE_REASON: ${{ steps.mbx.outputs.cache-save-reason }}
           CM_MBX_CACHE_KEY: ${{ steps.mbx.outputs.cache-primary-key }}
         run: cargo xtask ci windows-x64 --stage compile --cache mbx
+      - name: 按生产记录拆分程序
+        if: steps.compile.outputs.cm_units == 'true' && fromJSON(inputs.plan).role == 'produce'
+        id: split
+        run: |
+          python -I -B - "target/ci-upload/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" <<'CM_SPLIT'
+          """按固定的独立上传范围存放程序。同一归档只下载一次。"""
+
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import stat
+          import sys
+          import tempfile
+          import zipfile
+
+
+          def group(key):
+              if not re.fullmatch("[a-zA-Z0-9_-]+", key):
+                  raise ValueError("程序名非法")
+              if key == "host" or key.startswith("mod-"):
+                  return key
+              if key in ("test-cargo-cm-test-author", "aux-cargo-cm"):
+                  return "rust-author"
+              if not key.startswith("test-"):
+                  raise ValueError("未登记的程序")
+              if key.startswith("test-cm-runtime-test-"):
+                  target = key[len("test-cm-runtime-test-") :]
+                  if target.startswith("ext_"):
+                      return "rust-ext"
+                  if target in ("state", "store", "upgrade", "settings"):
+                      return "rust-state"
+                  return "rust-runtime"
+              if key.startswith(("test-codex-modloader", "test-cm-test-support-")):
+                  return "rust-sdk"
+              if key.startswith(("test-cargo-cm-", "test-xtask-")):
+                  return "rust-tools"
+              return "rust-core"
+
+
+          def partition(index):
+              groups = {}
+              for key, row in index["programs"].items():
+                  if row["restored"] is not None or row["fingerprint"]["unknown"]:
+                      raise ValueError("恢复或未核实的单元不得发布")
+                  groups.setdefault(group(key), {})[key] = row
+              pair = groups.get("rust-author", {})
+              if pair and set(pair) != {"test-cargo-cm-test-author", "aux-cargo-cm"}:
+                  raise ValueError("作者测试与辅助程序缺少同源文件")
+              if (
+                  pair
+                  and pair["test-cargo-cm-test-author"]["nextest"]["unit"]["helper"]["sha256"]
+                  != pair["aux-cargo-cm"]["sha256"]
+              ):
+                  raise ValueError("作者辅助程序摘要不同")
+              return groups
+
+
+          def validate_file(path, row):
+              if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size != row["size"] or not row["size"]:
+                  raise ValueError("暂存文件类型或长度")
+              with path.open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != row["sha256"]:
+                      raise ValueError("暂存文件摘要")
+
+
+          def split(source, destination, index):
+              """把本次编译的快照拆分到独立目录，文件不重复存储。"""
+              groups = partition(index)
+              for key, row in index["programs"].items():
+                  validate_file(source / (key + ".bin"), row)
+              for name, records in groups.items():
+                  folder = destination / name
+                  folder.mkdir(parents=True, exist_ok=False)
+                  for key in records:
+                      filename = key + ".bin"
+                      (source / filename).rename(folder / filename)
+                  packet = dict(index, version=2, programs=records)
+                  (folder / "programs.json").write_text(json.dumps(packet, separators=(",", ":")), encoding="utf-8")
+              return sorted(groups)
+
+
+          def measurement(source, index):
+              def sizes(groups):
+                  result = {}
+                  for name, members in groups.items():
+                      with tempfile.TemporaryFile() as buf:
+                          with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+                              z.writestr(
+                                  "programs.json",
+                                  json.dumps(dict(index, version=2, programs=members), separators=(",", ":")),
+                              )
+                              for key in members:
+                                  z.write(source / (key + ".bin"), key + ".bin")
+                          result[name] = buf.tell()
+                  return result
+
+              records = index["programs"]
+              author = ("test-cargo-cm-test-author", "aux-cargo-cm")
+              by_target = sizes({key: {key: value} for key, value in records.items()})
+              grouped = sizes(partition(index))
+              print(
+                  "CM archive measurement",
+                  json.dumps(
+                      dict(
+                          target=[len(by_target), sum(by_target.values())],
+                          grouped=[len(grouped), sum(grouped.values())],
+                          author=[sum(by_target[k] for k in author), grouped["rust-author"]],
+                          layout=[by_target["test-codex-modloader-abi-test-c_layout"], grouped["rust-sdk"]],
+                          groups=grouped,
+                      )
+                  ),
+              )
+
+
+          if __name__ == "__main__":
+              source = Path(sys.argv[1])
+              index = json.loads((source / "programs.json").read_bytes())
+              if sys.argv[2:] == ["--measure"]:
+                  measurement(source, index)
+              else:
+                  rid, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
+                  if (index["run_id"], index["attempt"]) != (rid, attempt) or index["plan"] != json.loads(
+                      os.environ["CM_PLAN"]
+                  ):
+                      raise ValueError("上传与生产计划不符")
+                  groups = split(source, source.parent / f"groups-{rid}-{attempt}", index)
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                      print("groups=" + json.dumps(groups, separators=(",", ":")), file=out)
+          CM_SPLIT
+      - name: 保存 host 的生产记录
+        if: steps.split.outcome == 'success' && contains(fromJSON(steps.split.outputs.groups), 'host')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        continue-on-error: true
+        with:
+          name: cm-host-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/ci-upload/groups-${{ github.run_id }}-${{ github.run_attempt }}/host/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 1
+      - name: 保存 mod-example-tool 的生产记录
+        if: steps.split.outcome == 'success' && contains(fromJSON(steps.split.outputs.groups), 'mod-example-tool')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        continue-on-error: true
+        with:
+          name: cm-mod-example-tool-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/ci-upload/groups-${{ github.run_id }}-${{ github.run_attempt }}/mod-example-tool/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
+      - name: 保存 rust-author 的生产记录
+        if: steps.split.outcome == 'success' && contains(fromJSON(steps.split.outputs.groups), 'rust-author')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        continue-on-error: true
+        with:
+          name: cm-rust-author-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/ci-upload/groups-${{ github.run_id }}-${{ github.run_attempt }}/rust-author/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
+      - name: 保存 rust-ext 的生产记录
+        if: steps.split.outcome == 'success' && contains(fromJSON(steps.split.outputs.groups), 'rust-ext')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        continue-on-error: true
+        with:
+          name: cm-rust-ext-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/ci-upload/groups-${{ github.run_id }}-${{ github.run_attempt }}/rust-ext/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
+      - name: 保存 rust-state 的生产记录
+        if: steps.split.outcome == 'success' && contains(fromJSON(steps.split.outputs.groups), 'rust-state')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        continue-on-error: true
+        with:
+          name: cm-rust-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/ci-upload/groups-${{ github.run_id }}-${{ github.run_attempt }}/rust-state/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
+      - name: 保存 rust-runtime 的生产记录
+        if: steps.split.outcome == 'success' && contains(fromJSON(steps.split.outputs.groups), 'rust-runtime')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        continue-on-error: true
+        with:
+          name: cm-rust-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/ci-upload/groups-${{ github.run_id }}-${{ github.run_attempt }}/rust-runtime/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
+      - name: 保存 rust-sdk 的生产记录
+        if: steps.split.outcome == 'success' && contains(fromJSON(steps.split.outputs.groups), 'rust-sdk')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        continue-on-error: true
+        with:
+          name: cm-rust-sdk-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/ci-upload/groups-${{ github.run_id }}-${{ github.run_attempt }}/rust-sdk/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
+      - name: 保存 rust-tools 的生产记录
+        if: steps.split.outcome == 'success' && contains(fromJSON(steps.split.outputs.groups), 'rust-tools')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        continue-on-error: true
+        with:
+          name: cm-rust-tools-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/ci-upload/groups-${{ github.run_id }}-${{ github.run_attempt }}/rust-tools/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
+      - name: 保存 rust-core 的生产记录
+        if: steps.split.outcome == 'success' && contains(fromJSON(steps.split.outputs.groups), 'rust-core')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        continue-on-error: true
+        with:
+          name: cm-rust-core-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/ci-upload/groups-${{ github.run_id }}-${{ github.run_attempt }}/rust-core/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
       - name: 保存本次编译成功的测试程序
         id: units
-        if: ${{ !cancelled() && steps.compile.outputs.cm_units == 'true' }}
+        if: ${{ !cancelled() && fromJSON(inputs.plan).schema == 2 && steps.compile.outputs.cm_units == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         continue-on-error: true
         with:
@@ -458,11 +1037,21 @@ jobs:
           path: cm/target/ci-upload/${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: error
           retention-days: 7
+          overwrite: false
           compression-level: 1
       - name: 工作区测试
         if: steps.compile.outcome == 'success' && contains(fromJSON(inputs.plan).stages, 'test')
         id: test
         run: cargo xtask ci windows-x64 --stage test --cache mbx
+      - name: 保留已核对的冒烟夹具
+        if: steps.test.outcome == 'success' && fromJSON(inputs.plan).role == 'accept' && !fromJSON(inputs.plan).carry
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        continue-on-error: true
+        with:
+          name: cm-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/host-fixtures/
+          retention-days: 14
+          if-no-files-found: error
       - name: 验证 Host 套件
         if: steps.test.outcome == 'success' && contains(fromJSON(inputs.plan).stages, 'smoke')
         id: smoke
@@ -476,13 +1065,13 @@ jobs:
         env:
           CM_CACHE_DECISION: ${{ steps.guard.outputs.reason }}
           CM_DEPS_OUTCOME: ${{ steps.restore-deps.outcome }}
-          CM_COMPILER_OUTCOME: ${{ steps.restore-sccache.outcome || steps.mbx.outcome }}
+          CM_COMPILER_OUTCOME: ${{ steps.mbx.outcome }}
           CM_UNITS_ID: ${{ steps.units.outputs.artifact-id }}
           CM_UNITS_DIGEST: ${{ steps.units.outputs.artifact-digest }}
           CM_UNITS_OUTCOME: ${{ steps.units.outcome }}
           CM_DEPS_KEY: ${{ fromJSON(inputs.plan).cache.deps.key }}
           CM_DEPS_MATCHED: ${{ steps.restore-deps.outputs.cache-matched-key }}
-          CM_SCCACHE_MATCHED: ${{ steps.restore-sccache.outputs.cache-matched-key }}
+
         run: bash xtask/src/ci/setup.sh x86_64-pc-windows-msvc cargo xtask ci windows-x64 --stage report --cache mbx
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -490,4 +1079,4 @@ jobs:
           name: cm-test-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: cm/target/cache-report.json
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
