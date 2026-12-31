@@ -1,0 +1,106 @@
+name: M1-18 windows-x64 mbx 冷编译与独立符号
+on:
+  push:
+    branches: [validation/m1-18-six-platforms]
+    paths: [.github/workflows/m118-windows-components.yml]
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  host:
+    if: github.repository == 'DS-Dev-Org/CM-build-windows-x64-mbx'
+    runs-on: windows-2025
+    timeout-minutes: 215
+    defaults:
+      run:
+        shell: bash
+        working-directory: cm
+    env:
+      CM_SOURCE: 72970fecf6149dac83684771ff29f858d2ff1008
+      CM_TEST_COLD: 'true'
+      CM_TARGET: x86_64-pc-windows-msvc
+      CM_CI_MBX_VERSION: '2.5.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: DS-Dev-Org/CM
+          ref: 72970fecf6149dac83684771ff29f858d2ff1008
+          path: cm
+          persist-credentials: false
+      - name: 核对候选和原生并行度
+        run: |
+          git config --global --add safe.directory "$(pwd -P)"
+          [[ "$(git rev-parse HEAD)" == "$CM_SOURCE" && -z "${CM_PLAN+x}" ]]
+          [[ ! -e target/upstream && ! -e target/ci-programs.json && ! -e ../cm-verified ]]
+          sh xtask/src/ci/jobs.sh
+      - name: 核验独立 mbx 2.5.1
+        run: |
+          dir="$RUNNER_TEMP/mbx-cli"
+          mkdir "$dir"
+          cd "$dir"
+          curl -fsSL --retry 2 -o mbx.zip 'https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-x86_64-pc-windows-msvc.zip'
+          echo 'a8ff53d3d4245ebfac9100ca0dc8baa97a85f75c0fd56d975ea853f3613f905c  mbx.zip' | sha256sum -c -
+          python -I -B -m zipfile -e mbx.zip .
+          exe=$(find . -type f -name 'mbx.exe')
+          test -f "$exe"
+          "$exe" --version | grep -F 2.5.1
+          echo "$(cygpath -m "$(dirname "$PWD/$exe")")" >> "$GITHUB_PATH"
+      - name: 按锁定发行参数实编并配对独立符号
+        run: bash xtask/src/ci/setup.sh x86_64-pc-windows-msvc cargo xtask ci windows-x64 --stage setup,compile --cache mbx
+      - name: 核对编译来源与交接文件
+        run: |
+          python -I -B - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          env = os.environ
+          a = json.loads(Path("target/cache-report.json").read_bytes())
+          assert a["sha"] == env["CM_SOURCE"] and a["platform"] == "windows-x64"
+          assert a["pipeline"] == "mbx" and a["cache_write"] is False
+          assert all(a["steps"][s]["status"] == "passed" for s in ("setup","compile"))
+          assert a["transfers"]["recovered_bytes"] == 0 and a["compile_counts"]["host"] == 1
+          h, = [x for x in a["compiler_runs"] if "host" in x["units"]]
+          assert h["status"] == "passed" and h["exit"] == 0
+          assert h["cargo_build_jobs"] == int(env["CARGO_BUILD_JOBS"])
+          p, t = a["programs"]["host"], a["host_symbols"]
+          assert p["action"] == "compiled" and p["sha256"] == t["program"]["sha256"]
+          assert t["function"] == "main" and t["identity"] and t["target"] == env["CM_TARGET"]
+          measured = {}
+          for kind, path in (("program", "target/upstream/codex/codex-rs/target/x86_64-pc-windows-msvc/release/cm.exe"), ("symbols", "target/ci-symbols/cm-windows-x64-symbols.tar.gz")):
+              file = Path(path)
+              assert file.is_file() and not file.is_symlink()
+              with file.open("rb") as f:
+                  digest = hashlib.file_digest(f, "sha256").hexdigest()
+              measured[kind] = dict(name=file.name, size=file.stat().st_size, sha256=digest)
+              assert measured[kind] == t[kind], kind
+          record = dict(source=a["sha"], repository=env["GITHUB_REPOSITORY"], worker=env["GITHUB_SHA"],
+                        ref=env["GITHUB_REF"], run=int(env["GITHUB_RUN_ID"]), attempt=int(env["GITHUB_RUN_ATTEMPT"]),
+                        target=env["CM_TARGET"], pipeline=a["pipeline"], cold=True, measured=measured)
+          Path("target/measured.json").write_text(json.dumps(record))
+          print(record)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: raw-host-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            cm/target/upstream/codex/codex-rs/target/x86_64-pc-windows-msvc/release/cm.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: symbols-host-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            cm/target/ci-symbols/cm-windows-x64-symbols.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: proof-host-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 6
+          path: |
+            cm/target/cache-report.json
+            cm/target/measured.json
