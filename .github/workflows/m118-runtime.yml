@@ -1,0 +1,128 @@
+name: M1-18 windows-x64 mbx 工作进程和回归输入
+on:
+  push:
+    branches: [validation/m1-18-six-platforms]
+    paths: [.github/workflows/m118-runtime.yml]
+permissions:
+  contents: read
+cache-mode: none
+env:
+  CM_HOST: x86_64-pc-windows-msvc
+  CM_TARGET: x86_64-pc-windows-msvc
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_HOME: C:/cmc
+defaults:
+  run:
+    shell: bash
+jobs:
+  dynamic:
+    if: github.repository == 'DS-Dev-Org/CM-build-windows-x64-mbx'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CM_SOURCE: 72970fecf6149dac83684771ff29f858d2ff1008
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: DS-Dev-Org/CM
+          ref: 72970fecf6149dac83684771ff29f858d2ff1008
+          persist-credentials: false
+      - name: 核对实编来源和并行度
+        run: |
+          test "$(git rev-parse HEAD)" = "$CM_SOURCE"
+          sh xtask/src/ci/jobs.sh
+          rustup set default-host "$CM_HOST"
+          rustup toolchain install 1.95.0 --profile minimal --target "$CM_TARGET"
+      - name: 核验独立 mbx 2.5.1
+        run: |
+          dir="$RUNNER_TEMP/mbx-cli"
+          mkdir "$dir"
+          cd "$dir"
+          curl -fsSL --retry 2 -o mbx.zip 'https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-x86_64-pc-windows-msvc.zip'
+          echo 'a8ff53d3d4245ebfac9100ca0dc8baa97a85f75c0fd56d975ea853f3613f905c  mbx.zip' | sha256sum -c -
+          python -I -B -m zipfile -e mbx.zip .
+          exe=$(find . -type f -name 'mbx.exe')
+          test -f "$exe"
+          "$exe" --version | grep -F 2.5.1
+          echo "$(cygpath -m "$(dirname "$PWD/$exe")")" >> "$GITHUB_PATH"
+      - name: 实编独立工作进程
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: |
+          mkdir -p target/proof
+          rustc -vV | tee target/proof/rustc
+          grep -Fx "host: $CM_HOST" target/proof/rustc
+          mbx --version | tee target/proof/builder
+          mbx build --locked --release --target "$CM_TARGET" --features shared-host -p cm-runtime --bin cm-mod-host
+          ls -ld "target/$CM_TARGET/release/"cm*
+      - name: 核实工作进程架构与实际符号
+        run: |
+          python -I -B - <<'PY'
+          from pathlib import Path
+          import os, sys, json
+          sys.path.insert(0, str(Path('xtask/src/ci').resolve()))
+          from symbols import separate
+          env = os.environ
+          target = env["CM_TARGET"]
+          root = Path('target') / target / "release"
+          info = separate(root / "cm-mod-host.exe", target, Path("target/ci-symbols"))
+          assert info["function"] == "main" and info["identity"]
+          row = dict(source=env["CM_SOURCE"], workflow=env["GITHUB_SHA"], repository=env["GITHUB_REPOSITORY"],
+                     lane="mbx", run=int(env["GITHUB_RUN_ID"]), attempt=int(env["GITHUB_RUN_ATTEMPT"]),
+                     jobs=int(env["CARGO_BUILD_JOBS"]), pair=info)
+          print(row)
+          Path("target/proof/origin.json").write_text(json.dumps(row))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: raw-dynamic-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/x86_64-pc-windows-msvc/release/cm-mod-host.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: symbols-dynamic-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/ci-symbols/cm-mod-host-windows-x64-symbols.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: proof-dynamic-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 6
+          path: |
+            target/proof/
+  cases:
+    if: github.repository == 'DS-Dev-Org/CM-build-windows-x64-mbx'
+    runs-on: windows-2025
+    timeout-minutes: 65
+    env:
+      CM_SOURCE: 5ab794450cc302002a5f064ba7eaa0b0864bb320
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: DS-Dev-Org/CM
+          ref: 5ab794450cc302002a5f064ba7eaa0b0864bb320
+          persist-credentials: false
+      - name: 编译测试父进程所用的真实原生包与两版翻译
+        run: |
+          sh xtask/src/ci/jobs.sh
+          rustup set default-host "$CM_HOST"
+          rustup toolchain install 1.95.0 --profile minimal --target "$CM_TARGET"
+          bash xtask/src/ci/desktop_cases.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: inputs-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/cases/
