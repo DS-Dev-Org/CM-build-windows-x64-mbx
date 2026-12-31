@@ -1,0 +1,100 @@
+name: M1-18 windows-x64 mbx 解包与集成验收
+on:
+  push:
+    branches: [validation/m1-18-six-platforms]
+    paths: [.github/workflows/m118-desktop-accept-nested.yml]
+permissions:
+  contents: read
+  actions: read
+cache-mode: none
+jobs:
+  native:
+    if: github.repository == 'DS-Dev-Org/CM-build-windows-x64-mbx'
+    runs-on: windows-2025
+    timeout-minutes: 85
+    defaults:
+      run:
+        shell: bash
+    env:
+      CM_ORIGIN: '{"source":"7746ddf5f59f4b268efddf49dc9d3eb79d3cb94b","platform":"windows-x64","lane":"mbx","repository":"DS-Dev-Org/CM-build-windows-x64-mbx","target":"x86_64-pc-windows-msvc","host_run":52943062777,"host_workflow":"d46402eee7371f7e8093245930c200262e6f8af5","worker_run":52943062741,"worker_workflow":"d46402eee7371f7e8093245930c200262e6f8af5","cases_run":52931542645,"cases":{"capabilities.json":"c5b47cfd4bd3ddcf5328a72dbbe741bbac0be759a26eb7b8f9606d458918386e","fixtures.tar.gz":"ccdb67c8b6623c64aa3871a2539df3464a05f7c26c0b849f36c3d1725d8bd061","rustc":"185aa337caf524a621d7b1ce7b21a4d6f92f3ea592d009e481fea0e00e0d0434","sha256":"fa542c2bbde3ae2c7d4399abc063308dc14aa69997ec7ee9eb95a303e23b9362","source":"aa5aa6a8ef63e093fc80d7e6a90773c6c28be5fb029f3879dc0710bba46d2e30","translate-0.1.0-windows-x64.cmod":"3efddcd7e09156719eb1c55177bae6d8528962d680a84d13a177bd8105ee29b7","translate-0.1.1-windows-x64.cmod":"feeb89b89a76c3ac406e076b746a16ce7c251645a54d469174cc252bde2d7fb0"},"codex":"d573b2f9ccf380d05a1628b2e17c991230e7efa7064c6899c98653c019a51886","LICENSE":"d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc","NOTICE":"9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915","rg":"54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0","pairs":{"cm.exe":{"address":"0x2ae4cf0","before":{"name":"cm.exe","sha256":"f697124ea42d81d662d193b6efd0d7fad6871d340d9688a381ee1ae0b0b55b46","size":387802112},"elapsed_us":27796000,"function":"main","identity":"6fcdea5b-1104-1fc1-3918-d5a82b42368e:1","program":{"name":"cm.exe","sha256":"f697124ea42d81d662d193b6efd0d7fad6871d340d9688a381ee1ae0b0b55b46","size":387802112},"symbols":{"name":"cm-windows-x64-symbols.tar.gz","sha256":"1c29317b2c2378b7afa6cca68fbf6b349d874cb28ee08c0ac6beb7d96d96222c","size":364148134},"target":"x86_64-pc-windows-msvc"},"cm-mod-host.exe":{"target":"x86_64-pc-windows-msvc","identity":"ddf67a19-0d40-4322-95fc-d16514430469:1","before":{"name":"cm-mod-host.exe","size":5329920,"sha256":"3d66058f762a51ed648b448fffc5035cb98381816e773a66d1a168f4065ac414"},"program":{"name":"cm-mod-host.exe","size":5329920,"sha256":"3d66058f762a51ed648b448fffc5035cb98381816e773a66d1a168f4065ac414"},"symbols":{"name":"cm-mod-host-windows-x64-symbols.tar.gz","size":6419990,"sha256":"807ff9a005524cca2cba12503ccbad01e303bd21df5501604914972f8fa19140"},"address":"0xb9500","function":"main","elapsed_us":500000}}}'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: DS-Dev-Org/CM
+          ref: 7746ddf5f59f4b268efddf49dc9d3eb79d3cb94b
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18324954663'
+          run-id: '52943062777'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: incoming
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18326241232'
+          run-id: '52943062777'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: incoming
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18319194689'
+          run-id: '52943062741'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: incoming
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18320661803'
+          run-id: '52943062741'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: incoming
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18316435787'
+          run-id: '52931542645'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: incoming/cases
+      - name: 核对固定上游程序和许可
+        working-directory: incoming
+        run: |
+          curl --retry 2 -fsSL 'https://github.com/openai/codex/releases/download/rust-v0.175.0/codex-package-x86_64-pc-windows-msvc.tar.gz' -o codex.tar.gz
+          echo 'd573b2f9ccf380d05a1628b2e17c991230e7efa7064c6899c98653c019a51886  codex.tar.gz' | sha256sum -c -
+          for name in LICENSE NOTICE; do
+            curl --retry 2 -fsSL "https://raw.githubusercontent.com/openai/codex/e238de1bcd1053af0d24da373a37391f5dd4df63/$name" -o "codex-$name"
+          done
+          curl --retry 2 -fsSL 'https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz' -o ripgrep.tar.gz
+          echo '54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0  ripgrep.tar.gz' | sha256sum -c -
+      - name: 验证两份符号、交换拒绝与整包复核
+        run: |
+          test "$(git rev-parse HEAD)" = "7746ddf5f59f4b268efddf49dc9d3eb79d3cb94b"
+          python -X utf8 -I -B -u xtask/src/ci/desktop_release.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: runtime-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/desktop/cm-windows-x64.tar.gz
+      - name: 实测管理、翻译、重载、恢复、审批和系统沙箱
+        run: python -X utf8 -I -B -u xtask/src/ci/desktop_accept.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: accept-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 6
+          path: |
+            target/desktop/release.json
+            target/desktop/checks.json
