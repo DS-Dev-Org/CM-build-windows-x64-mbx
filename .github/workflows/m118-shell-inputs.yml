@@ -1,0 +1,44 @@
+name: M1-18 windows-x64 mbx 测试 mod 的 Windows 系统命令规则与原生输入
+on:
+  push:
+    branches: [validation/m1-18-six-platforms]
+    paths: [.github/workflows/m118-shell-inputs.yml]
+permissions:
+  contents: read
+cache-mode: none
+env:
+  CM_HOST: x86_64-pc-windows-msvc
+  CM_TARGET: x86_64-pc-windows-msvc
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_HOME: C:/cmc
+defaults:
+  run:
+    shell: bash
+jobs:
+  cases:
+    if: github.repository == 'DS-Dev-Org/CM-build-windows-x64-mbx'
+    runs-on: windows-2025
+    timeout-minutes: 65
+    env:
+      CM_SOURCE: 483da80b0266fdb50d1c6e24a0d91b6ff48530c1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: DS-Dev-Org/CM
+          ref: 483da80b0266fdb50d1c6e24a0d91b6ff48530c1
+          persist-credentials: false
+      - name: 编译测试父进程所用的真实原生包与两版翻译
+        run: |
+          sh xtask/src/ci/jobs.sh
+          rustup set default-host "$CM_HOST"
+          rustup toolchain install 1.95.0 --profile minimal --target "$CM_TARGET"
+          bash xtask/src/ci/desktop_cases.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: inputs-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/cases/
